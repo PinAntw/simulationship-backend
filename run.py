@@ -1,5 +1,4 @@
 import uvicorn
-import os
 
 if __name__ == "__main__":
     # 指向 app.main:app

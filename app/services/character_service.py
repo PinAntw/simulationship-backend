@@ -1,3 +1,4 @@
+# simulationship-backend/app/services/character_service.py
 from sqlmodel import Session, select, delete
 from app.db.session import engine
 from app.models.character import Character
