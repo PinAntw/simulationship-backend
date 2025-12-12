@@ -8,7 +8,6 @@ from app.core.game_state import game_state
 from app.models.character import Character
 from app.db.session import engine  # 依你實際的 engine 位置
 
-# 這裡不要再 prefix="/api" 了，交給外層去加
 router = APIRouter(tags=["Pairing"])
 
 

@@ -1,291 +1,166 @@
-# simulationship-backend/app/services/game_engine.py
+# app/services/game_engine.py
 import asyncio
-import random
-import math
-
+import time
 from app.core.game_state import game_state
+from app.services.game_flow_service import flow_service  # 引入 Flow Service
 from app.core.socket_manager import manager
-from app.services import ai_engine, character_service, chat_service, memory_service
-from app.core.map_config import get_zone_name
-from app.core.enums import Phase  # 使用 Phase Enum
+from app.services import character_service
+from app.core.enums import Phase
+from app.core.game_config import (
+    GAME_TICK_INTERVAL, 
+    AI_CHAT_SPOTS, 
+    IDLE_DECISION_INTERVAL, 
+    SESSION_DECISION_INTERVAL
+)
+from app.core.agent import Agent
 
+_last_decision_ts: dict[int, float] = {}
+_prev_phase: Phase | None = None
 
 async def game_loop():
-    print("🚀 遊戲引擎待命中 (Game Engine Standing By)...")
+    global _prev_phase
+    print("🚀 遊戲引擎啟動 (Game Engine Started)")
+
     while True:
-        # 1. 檢查遊戲是否正在運行
-        if not game_state.is_running:
-            await asyncio.sleep(1)
-            continue
+        # 1. 基礎心跳 (Heartbeat)
+        await asyncio.sleep(GAME_TICK_INTERVAL)
 
-        # 思考間隔
-        await asyncio.sleep(5)
-
-        # 沒有連線的話，不用推進
+        # 2. 如果沒人連線，稍微省點資源 (可選)
         if not manager.active_connections:
             continue
 
-        # 2. 讀取當前 phase
-        current_phase: Phase = game_state.phase
-        print(
-            f"🔄 Game Loop Tick - Day {game_state.day}, "
-            f"Phase: {current_phase}, Tick: {game_state.phase_tick + 1}"
-        )
+        # 3. 處理狀態流轉 (Time Progression)
+        #    這會檢查時間是否到了，並自動呼叫 flow_service.transition_to()
+        #    也會自動處理 GAME_OVER 的邏輯
+        if game_state.is_running:
+            await flow_service.check_phase_progression()
 
-        # === 廣播目前 Phase 給前端（給上方小標籤用） ===
-        await manager.broadcast({
-            "type": "GAME_PHASE",
-            "payload": {
-                "phase": current_phase.name,           # ✅ 轉成字串 "AI_CHAT"
-                "phase_tick": game_state.phase_tick,   # 0-based
-            }
-        })
+        # 4. 輔助廣播 (Tick)
+        #    雖然 Snapshot 包含了所有資訊，但為了讓前端倒數計時更滑順，可以單獨送 tick
+        if game_state.is_running and game_state.phase != Phase.GAME_OVER:
+            await manager.broadcast({
+                "type": "TICK",
+                "payload": {
+                    "phase": game_state.phase.name,
+                    "tick": game_state.phase_tick,
+                    "day": game_state.day
+                }
+            })
 
-        # 3. 玩家回合：暫停 AI 決策，只讓前端做互動
-        if current_phase is Phase.PLAYER_TURN:
-            game_state.tick_phase()
+        # 偵測 Phase 改變 (僅用於重置 AI 思考冷卻時間)
+        current_phase = game_state.phase
+        if _prev_phase != current_phase:
+            _last_decision_ts.clear()
+            _prev_phase = current_phase
+
+        # === 以下為 AI 運算區 ===
+        
+        # 如果是 Host 階段或遊戲結束，不跑 AI
+        if current_phase in [Phase.PLAYER_TURN, Phase.GAME_OVER]:
+            continue
+        
+        # 如果遊戲暫停，也不跑 AI
+        if not game_state.is_running:
             continue
 
-        # 4. 取得所有角色 & 準備名單
-        characters = character_service.get_all()
-        name_to_id = {c.name: c.id for c in characters}
-        name_to_char = {c.name: c for c in characters}
+        # 讀取角色資料
+        db_chars = character_service.get_all()
+        agents = [Agent(c) for c in db_chars]
+        if not agents:
+            continue
 
-        # === [AI_CHAT] 第一輪：把玩家指定配對移到同一房間中心，且只做一次 ===
+        # AI_CHAT 特殊邏輯：就座
         if (
             current_phase is Phase.AI_CHAT
             and not game_state.ai_chat_seated
             and game_state.player_pairs
         ):
-            base_spots = [
-                (200, 200),  # Living Room
-                (600, 150),  # Kitchen
-                (200, 450),  # Bedroom
-                (600, 450),  # Garden
-            ]
-            spot_idx = 0
-
-            game_state.clear_chat_sessions()
-
-            for a, b in game_state.player_pairs:
-                if a not in name_to_char or b not in name_to_char:
-                    continue
-
-                base_x, base_y = base_spots[spot_idx % len(base_spots)]
-                spot_idx += 1
-
-                ax, ay = base_x - 20, base_y
-                bx, by = base_x + 20, base_y
-
-                char_a = name_to_char[a]
-                char_b = name_to_char[b]
-
-                char_a.x, char_a.y = ax, ay
-                char_b.x, char_b.y = bx, by
-
-                updated_a = character_service.update_state(
-                    char_a.id, ax, ay, char_a.thought or "就座準備對話"
-                )
-                updated_b = character_service.update_state(
-                    char_b.id, bx, by, char_b.thought or "就座準備對話"
-                )
-
-                if updated_a:
-                    await manager.broadcast({
-                        "type": "MOVE_CHAR",
-                        "payload": {
-                            "char_id": updated_a.name,
-                            "x": updated_a.x,
-                            "y": updated_a.y,
-                            "color": updated_a.avatar_color
-                        },
-                        "log": f"{updated_a.name} moved to AI chat spot ({updated_a.x}, {updated_a.y})"
-                    })
-                if updated_b:
-                    await manager.broadcast({
-                        "type": "MOVE_CHAR",
-                        "payload": {
-                            "char_id": updated_b.name,
-                            "x": updated_b.x,
-                            "y": updated_b.y,
-                            "color": updated_b.avatar_color
-                        },
-                        "log": f"{updated_b.name} moved to AI chat spot ({updated_b.x}, {updated_b.y})"
-                    })
-
-                game_state.set_chat_session(a, b)
-
-            # ★ 標記：這個 AI_CHAT phase 已經就座過了，不要再重複
+            await _handle_ai_chat_seating(agents)
             game_state.ai_chat_seated = True
+            # 座位安排好後，強制再送一次位置更新 (雖然後面 move 會送，但保險起見)
+            continue
 
-        # === 廣播 Day / Round / Phase 給前端（Inspector / header 用） ===
+        # === 決定誰要思考 (Throttling) ===
+        now = time.monotonic()
+        agents_to_update: list[Agent] = []
+
+        for agent in agents:
+            partner = game_state.get_chat_partner(agent.name)
+            in_session = partner is not None
+            interval = SESSION_DECISION_INTERVAL if in_session else IDLE_DECISION_INTERVAL
+
+            last_ts = _last_decision_ts.get(agent.id, 0.0)
+            if now - last_ts >= interval:
+                agents_to_update.append(agent)
+                _last_decision_ts[agent.id] = now
+
+        if not agents_to_update:
+            continue
+
+        try:
+            # A. 感知
+            for agent in agents_to_update:
+                await agent.sense(db_chars)
+
+            # B. 思考
+            print(f"🧠 Agents thinking... ({len(agents_to_update)})")
+            await asyncio.gather(
+                *[agent.think(current_phase) for agent in agents_to_update]
+            )
+
+            # C. 行動
+            for agent in agents_to_update:
+                await agent.act(manager, current_phase)
+
+        except Exception as e:
+            print(f"❌ Error in game loop AI step: {e}")
+
+
+async def _handle_ai_chat_seating(agents: list[Agent]):
+    """處理 AI_CHAT 階段的強制就座邏輯"""
+    print("🪑 Arranging seats for AI_CHAT...")
+    game_state.clear_chat_sessions()
+
+    agent_map = {a.name: a for a in agents}
+    spot_idx = 0
+
+    for name_a, name_b in game_state.player_pairs:
+        if name_a not in agent_map or name_b not in agent_map:
+            continue
+
+        base_x, base_y = AI_CHAT_SPOTS[spot_idx % len(AI_CHAT_SPOTS)]
+        spot_idx += 1
+
+        agent_a = agent_map[name_a]
+        agent_b = agent_map[name_b]
+
+        # 更新 DB
+        character_service.update_state(agent_a.id, base_x - 20, base_y, "Seated")
+        character_service.update_state(agent_b.id, base_x + 20, base_y, "Seated")
+
+        # 鎖定對話
+        game_state.set_chat_session(name_a, name_b)
+
+        # 廣播瞬移
         await manager.broadcast({
-            "type": "GAME_STATE",
+            "type": "MOVE_CHAR",
             "payload": {
-                "day": game_state.day,
-                "round": game_state.phase_tick + 1,
-                "phase": game_state.phase.name,   
-            }
+                "char_id": name_a,
+                "x": base_x - 20,
+                "y": base_y,
+                "color": agent_a.char.avatar_color,
+            },
+            "log": f"{name_a} seated for chat.",
+        })
+        await manager.broadcast({
+            "type": "MOVE_CHAR",
+            "payload": {
+                "char_id": name_b,
+                "x": base_x + 20,
+                "y": base_y,
+                "color": agent_b.char.avatar_color,
+            },
+            "log": f"{name_b} seated for chat.",
         })
 
-        # === 之後跑 AI 決策 ===
-        for char in characters:
-            try:
-                # ==========================================
-                # A. 感知階段 (Senses)
-                # ==========================================
-                my_zone = get_zone_name(char.x, char.y)
-                audible_history = chat_service.get_audible_chats(char.x, char.y, limit=5)
-                memory_text = memory_service.get_memories_grouped_by_name(char.id)
-
-                nearby_names = []
-                for other in characters:
-                    if char.id == other.id:
-                        continue
-
-                    dist = math.dist([char.x, char.y], [other.x, other.y])
-                    other_zone = get_zone_name(other.x, other.y)
-
-                    if dist < 200 and my_zone == other_zone:
-                        nearby_names.append(other.name)
-
-                # ==========================================
-                # B. 決策階段 (Thinking)
-                # ==========================================
-                my_partner = game_state.get_chat_partner(char.name)
-
-                decision = await asyncio.to_thread(
-                    ai_engine.get_ai_decision,
-                    char.name,
-                    char.personality,
-                    (char.x, char.y),
-                    nearby_names,
-                    audible_history,
-                    memory_text,
-                    my_partner,      # 目前的對話夥伴
-                    current_phase,   # 傳進去給 ai_engine 做提示用
-                )
-
-                ai_action = decision.get("action")
-                conv_status = decision.get("conversation_status", "CONTINUE")
-                content = decision.get("content")
-
-                # ==========================================
-                # C. 對話鎖定與狀態管理
-                # ==========================================
-                # 有玩家配對：不在這裡自動換伴侶
-                if (
-                    ai_action == "talk"
-                    and content
-                    and not game_state.player_pairs
-                ):
-                    target_name = my_partner
-                    if not target_name and nearby_names:
-                        target_name = nearby_names[0]
-
-                    if target_name:
-                        game_state.set_chat_session(char.name, target_name)
-                        if not my_partner:
-                            print(f"🔒 Session Locked: {char.name} <-> {target_name}")
-
-                if conv_status == "END" and my_partner:
-                    game_state.end_chat_session(char.name)
-                    print(f"🔓 Session Ended: {char.name} said goodbye to {my_partner}")
-
-                # ==========================================
-                # 規則檢查 (Rule Enforcement)
-                # ==========================================
-                # ⚠️ AI_CHAT phase：完全不改成 move，由後面 Acting 來「吃掉移動」
-                if (
-                    current_phase is not Phase.AI_CHAT
-                    and ai_action == "talk"
-                    and not nearby_names
-                    and not my_partner
-                ):
-                    decision["action"] = "move"
-                    decision["content"] = None
-                    decision["thought"] = (decision.get("thought") or "") + " (想說話但沒人，只好閉嘴並移動)"
-                    decision["target_x"] = char.x + random.randint(-30, 30)
-                    decision["target_y"] = char.y + random.randint(-30, 30)
-
-                # Inspector 廣播決策
-                await manager.broadcast({
-                    "type": "AGENT_DECISION",
-                    "payload": {
-                        "char_id": char.name,
-                        "char_color": char.avatar_color,
-                        "thought": decision.get("thought", "..."),
-                        "action": decision.get("action"),
-                        "target": f"({decision.get('target_x')}, {decision.get('target_y')})",
-                        "content": decision.get("content"),
-                        "new_memory": decision.get("new_memory"),
-                        "conversation_status": conv_status
-                    }
-                })
-
-                # ==========================================
-                # D. 記憶處理 (Learning)
-                # ==========================================
-                new_mem_obj = decision.get("new_memory")
-                if new_mem_obj and isinstance(new_mem_obj, dict):
-                    target_name = new_mem_obj.get("target_name")
-                    mem_content = new_mem_obj.get("content")
-                    target_id = name_to_id.get(target_name)
-                    if target_id and mem_content:
-                        memory_service.add_memory(char.id, target_id, mem_content)
-
-                # ==========================================
-                # E. 行動執行 (Acting)
-                # ==========================================
-
-                # E-1. 說話 (Talk)
-                if decision.get("action") == "talk" and decision.get("content"):
-                    content = decision.get("content")
-                    chat_service.save_chat(char.name, content, char.x, char.y)
-                    thought = decision.get('thought') or "說話中..."
-                    character_service.update_state(char.id, char.x, char.y, thought)
-
-                    await manager.broadcast({
-                        "type": "CHARACTER_SPEAK",
-                        "payload": {"char_id": char.name, "content": content},
-                        "log": f"🗣️ {char.name}: {content}"
-                    })
-
-                # E-2. 移動 / 其他
-                else:
-                    # ★ Phase.AI_CHAT：硬吃掉移動，位置不變
-                    if current_phase is Phase.AI_CHAT:
-                        thought = decision.get('thought') or "專心聊天階段..."
-                        character_service.update_state(char.id, char.x, char.y, thought)
-                        continue
-
-                    # 其他 phase 正常移動
-                    raw_x = decision.get('target_x', char.x)
-                    raw_y = decision.get('target_y', char.y)
-
-                    safe_x = int(max(30, min(770, raw_x)))
-                    safe_y = int(max(30, min(570, raw_y)))
-
-                    thought = decision.get('thought') or "移動中..."
-
-                    updated = character_service.update_state(char.id, safe_x, safe_y, thought)
-                    new_zone = get_zone_name(safe_x, safe_y)
-
-                    if updated:
-                        await manager.broadcast({
-                            "type": "MOVE_CHAR",
-                            "payload": {
-                                "char_id": char.name,
-                                "x": updated.x,
-                                "y": updated.y,
-                                "color": updated.avatar_color
-                            },
-                            "log": f"{char.name} moved to {new_zone} ({safe_x}, {safe_y})"
-                        })
-
-            except Exception as e:
-                print(f"❌ Error in game loop for {char.name}: {e}")
-                continue
-
-        # 這一輪 game_loop 結束 → 暫時不自動換 phase
-        # game_state.tick_phase()
+    await flow_service.broadcast_snapshot()
